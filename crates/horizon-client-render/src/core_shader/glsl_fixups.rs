@@ -3,10 +3,11 @@
 //! - a function with `sampler2D` parameters is copied once per set of samplers its callers pass
 //!   (all of them a shader's global samplers), the copy reading those samplers by name;
 //! - an unsized array (`const float[] w = float[](...)`, `float w[] = ...`) takes the size its
-//!   initializer gives.
+//!   initializer gives;
+//! - an array declared with a `const int`'s size takes the constant's expression.
 
-/// The longest shader rewritten (vanilla's, includes expanded, are a few KiB).
-const MAX_LEN: usize = 64 * 1024;
+/// The longest shader rewritten (matching `MAX_EXPANDED` = 1 MiB).
+const MAX_LEN: usize = 1024 * 1024;
 
 /// The bytes the rewrite may scan for calls (the whole text per call it rewrites): thousands of
 /// calls leave the text as it was rather than freeze a load.
@@ -17,7 +18,115 @@ pub(super) fn fixups(text: &str) -> String {
     if text.len() > MAX_LEN {
         return text.to_owned();
     }
-    size_unsized_arrays(&specialize_sampler_params(text))
+    size_by_int_constants(&size_unsized_arrays(&specialize_sampler_params(text)))
+}
+
+/// The most `const int`s a shader's arrays are sized by.
+const MAX_INT_CONSTANTS: usize = 256;
+
+/// `type name[n]` becomes `type name[(expression)]` where `const int n = expression;` is in scope;
+/// accesses (`name[n]`) are left as they are. Two constants of one name and different values in
+/// one scope, which only exclusive `#if` branches allow, leave the text as it was; the same one
+/// twice is a guarded include pasted twice.
+fn size_by_int_constants(text: &str) -> String {
+    struct Constant<'a> {
+        name: &'a str,
+        expression: &'a str,
+        from: usize,
+        to: usize,
+    }
+    let bytes = text.as_bytes();
+    let mut constants: Vec<Constant> = Vec::new();
+    let mut scopes: Vec<Vec<usize>> = vec![Vec::new()];
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'{' => scopes.push(Vec::new()),
+            b'}' => {
+                for c in scopes.pop().unwrap_or_default() {
+                    constants[c].to = i;
+                }
+                if scopes.is_empty() {
+                    return text.to_owned();
+                }
+            }
+            b'c' if text[i..].starts_with("const int ")
+                && (i == 0 || !is_ident(char::from(bytes[i - 1]))) =>
+            {
+                let start = i + "const int ".len();
+                let Some(end) = text[start..].find([';', '{', '}']).map(|e| start + e) else {
+                    break;
+                };
+                if bytes[end] == b';'
+                    && let Some((name, expression)) = text[start..end].split_once('=')
+                {
+                    let (name, expression) = (name.trim(), expression.trim());
+                    if is_name(name) && !expression.is_empty() {
+                        let scope = scopes.last_mut().expect("the global scope stays");
+                        let same = scope.iter().find(|&&c| constants[c].name == name);
+                        match same {
+                            Some(&c) if constants[c].expression == expression => {}
+                            Some(_) => return text.to_owned(),
+                            None if constants.len() == MAX_INT_CONSTANTS => {
+                                return text.to_owned();
+                            }
+                            None => {
+                                scope.push(constants.len());
+                                constants.push(Constant {
+                                    name,
+                                    expression,
+                                    from: end,
+                                    to: text.len(),
+                                });
+                            }
+                        }
+                    }
+                }
+                i = end;
+                continue;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    if constants.is_empty() {
+        return text.to_owned();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut copied = 0;
+    let mut at = 0;
+    while let Some(found) = text[at..].find('[') {
+        let open = at + found;
+        at = open + 1;
+        let Some(close) = text[open..].find(']').map(|c| open + c) else {
+            break;
+        };
+        let size = text[open + 1..close].trim();
+        let Some(constant) = constants
+            .iter()
+            .filter(|c| c.name == size && c.from < open && open < c.to)
+            .max_by_key(|c| c.from)
+        else {
+            continue;
+        };
+        if !declares_an_array(text, open) {
+            continue;
+        }
+        out.push_str(&text[copied..=open]);
+        out.push('(');
+        out.push_str(constant.expression);
+        out.push(')');
+        copied = close;
+    }
+    out.push_str(&text[copied..]);
+    out
+}
+
+/// Whether the `[` at `open` follows `type name`, so it sizes a declaration.
+fn declares_an_array(text: &str, open: usize) -> bool {
+    ident_before(text, open)
+        .and_then(|(start, _)| ident_before(text, start))
+        .is_some_and(|(_, ty)| !matches!(ty, "return" | "else" | "case"))
 }
 
 fn is_ident(c: char) -> bool {
@@ -195,7 +304,11 @@ fn calls<'a>(
         let Some(close) = closing[open] else {
             continue;
         };
-        scanned.set(scanned.get() + close - open);
+        let next_scanned = scanned.get().saturating_add(close - open);
+        scanned.set(next_scanned);
+        if next_scanned > SCAN_BUDGET {
+            return Vec::new();
+        }
         out.push((at, close + 1, split_top(&text[open + 1..close])));
     }
     out
@@ -285,6 +398,7 @@ fn specialize_sampler_params(original: &str) -> String {
     // Bytes scanned for calls so far, against [`SCAN_BUDGET`].
     let scanned = std::cell::Cell::new(0usize);
     let spent = || scanned.get() > SCAN_BUDGET;
+    let mut skipped: std::collections::HashSet<String> = std::collections::HashSet::new();
     for _ in 0..16 {
         let functions = sampler_functions(&text);
         // From the outside in: no call inside another function still to be copied.
@@ -302,6 +416,7 @@ fn specialize_sampler_params(original: &str) -> String {
         };
         let Some(f) = functions.iter().find(|f| {
             f.body.is_some()
+                && !skipped.contains(&f.name)
                 && !spent()
                 && calls(&scanned, &text, &f.name, &spans_of(f))
                     .iter()
@@ -342,8 +457,12 @@ fn specialize_sampler_params(original: &str) -> String {
                 .map(|s| s.0)
                 .eq(f.samplers.iter().map(|s| s.0))
         });
-        if !followable || !same_places || spent() {
+        if spent() {
             break;
+        }
+        if !followable || !same_places {
+            skipped.insert(f.name.clone());
+            continue;
         }
         // A body may call another overload of itself with its own sampler (vanilla's
         // `sampleNearest` calls the six-argument one): once its sampler parameters read a
@@ -405,8 +524,12 @@ fn specialize_sampler_params(original: &str) -> String {
             next += 1;
             followable &= variants.len() <= 64 && !spent();
         }
-        if !followable {
+        if spent() {
             break;
+        }
+        if !followable {
+            skipped.insert(f.name.clone());
+            continue;
         }
         // One copy of an overload per set of samplers its callers pass, keeping its other
         // parameters; a prototype becomes the copies' prototypes.
@@ -453,6 +576,9 @@ fn specialize_sampler_params(original: &str) -> String {
         let mut edits: Vec<(usize, Option<(usize, String)>)> =
             call_starts.into_iter().map(|at| (at, None)).collect();
         let (mut moved, mut move_to) = (String::new(), None);
+        let mut emitted_moved: std::collections::HashMap<String, String> =
+            std::collections::HashMap::new();
+        let mut conflicting_moved = false;
         for g in &same {
             match (
                 &g.body,
@@ -460,11 +586,33 @@ fn specialize_sampler_params(original: &str) -> String {
             ) {
                 (Some(_), Some(end)) => {
                     edits.push((g.start, Some((g.end, String::new()))));
-                    moved.push_str(&copies_of(g));
+                    for chosen in &variants {
+                        let sig = signature(g, chosen);
+                        let body = specialize(g, chosen).map(|(b, _)| b).unwrap_or_default();
+                        match emitted_moved.get(&sig) {
+                            None => {
+                                emitted_moved.insert(sig.clone(), body.clone());
+                                moved.push_str(&format!("{sig} {body}\n"));
+                            }
+                            Some(prev) if prev == &body => {}
+                            Some(_) => {
+                                // Different bodies for the same signature (e.g. `#ifdef`/`#else`):
+                                // leave the shader untouched instead of dropping a branch.
+                                conflicting_moved = true;
+                                break;
+                            }
+                        }
+                    }
+                    if conflicting_moved {
+                        break;
+                    }
                     move_to = Some(end);
                 }
                 _ => edits.push((g.start, Some((g.end, copies_of(g))))),
             }
+        }
+        if conflicting_moved {
+            break;
         }
         if let Some(end) = move_to {
             edits.push((end, Some((end, format!("\n{moved}")))));
